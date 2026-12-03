@@ -16,6 +16,7 @@ import datetime
 import json
 import logging
 import os
+import re
 
 from config import config
 from flask import Flask, jsonify, request, send_from_directory
@@ -34,6 +35,62 @@ FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "fronten
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = config.max_content_length
 CORS(app)
+
+
+_OFFSET_RE = re.compile(r"^\s*([+-]?)(\d+):([0-5]\d):([0-5]\d)\s*$")
+
+
+def _format_ts(value: datetime.datetime) -> str:
+    """Format an aware datetime as UTC ISO-8601 with a ``Z`` suffix."""
+    return value.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _apply_event_ingested(document: dict, now: datetime.datetime) -> None:
+    """Handle ``event.ingested`` offsets (``-HH:MM:SS``) in place.
+
+    If the document contains ``event.ingested`` (nested ``{"event": {"ingested": ..}}``
+    or the flat key ``"event.ingested"``), the given offset is subtracted from
+    ``@timestamp`` and ``event.ingested`` is set to the current time.
+
+    Args:
+        document: The event; modified in place.
+        now: The current UTC time used for ``event.ingested``.
+
+    Raises:
+        ValueError: If the offset or ``@timestamp`` cannot be parsed.
+    """
+    event = document.get("event")
+    if isinstance(event, dict) and "ingested" in event:
+        holder, key, raw = event, "ingested", event["ingested"]
+    elif "event.ingested" in document:
+        holder, key, raw = document, "event.ingested", document["event.ingested"]
+    else:
+        return
+
+    match = _OFFSET_RE.match(raw) if isinstance(raw, str) else None
+    if not match:
+        raise ValueError(
+            f"Invalid event.ingested value {raw!r}; expected format '-HH:MM:SS'."
+        )
+    sign, hours, minutes, seconds = match.groups()
+    offset = datetime.timedelta(
+        hours=int(hours), minutes=int(minutes), seconds=int(seconds)
+    )
+    # "-HH:MM:SS" means: subtract; an explicit "+" is treated as an addition.
+    if sign == "+":
+        offset = -offset
+
+    try:
+        ts = datetime.datetime.fromisoformat(
+            str(document["@timestamp"]).replace("Z", "+00:00")
+        )
+    except ValueError as exc:
+        raise ValueError(f"Invalid @timestamp: {document['@timestamp']!r}.") from exc
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=datetime.timezone.utc)
+
+    document["@timestamp"] = _format_ts(ts - offset)
+    holder[key] = _format_ts(now)
 
 
 @app.get("/")
@@ -110,10 +167,12 @@ def create_event() -> object:
     index = request.args.get("index") or None
 
     try:
-        document["@timestamp"] = (
-            document.get("@timestamp")
-            or datetime.datetime.now(tz=datetime.timezone.utc).isoformat() + "Z"
-        )
+        now = datetime.datetime.now(tz=datetime.timezone.utc)
+        document["@timestamp"] = document.get("@timestamp") or _format_ts(now)
+        try:
+            _apply_event_ingested(document, now)
+        except ValueError as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 400
         result = push_event(document, index=index)
     except OpenSearchException as exc:
         logger.exception("Failed to push event to OpenSearch")

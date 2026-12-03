@@ -61,6 +61,12 @@ curl -X POST http://127.0.0.1:5000/api/events \
   -d '{"message": "hello", "level": "info"}'
 ```
 
+`@timestamp` is set to the current time if absent. If the event contains
+`event.ingested` (nested `{"event": {"ingested": ...}}` or the flat key
+`"event.ingested"`) with an offset in the format `-HH:MM:SS`, that offset is
+subtracted from `@timestamp`, and `event.ingested` is overwritten with the
+actual current UTC time. An invalid offset yields `400`.
+
 Responses:
 
 | Status | Meaning                                            |
@@ -108,7 +114,9 @@ input field — the user can edit it before pushing), `placeholder`.
 The component renders an **Index** text field; its value at push time determines
 the target index (`?index=`). Pushing with an empty index is blocked client-side.
 Next to it, a **Clear** button empties that index (`DELETE` on the same
-endpoint).
+endpoint). A number field next to **Push** sets how many times the event is
+pushed (default 1); the pushes run sequentially with a 1 ms delay between them
+and stop at the first error. `event-pushed` fires once per pushed event.
 
 **Events** (bubble + composed):
 `event-pushed` → `detail.response`, `index-cleared` → `detail.response`,
@@ -116,7 +124,7 @@ endpoint).
 
 **Slots:** `heading` for a custom title.
 
-**Parts** (for outside styling): `index`, `clear`, `input`, `button`.
+**Parts** (for outside styling): `index`, `clear`, `input`, `button`, `times`.
 
 Multiple instances are fully isolated and can coexist on one page.
 

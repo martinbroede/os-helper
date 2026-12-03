@@ -8,6 +8,9 @@
  *             edit it; the value at push time is appended as ?index=.
  *   placeholder  Placeholder text for the editor textarea.
  *
+ * A number input next to Push sets how many times the event is pushed (default
+ * 1), with a 1 ms delay between pushes. It stops at the first error.
+ *
  * Events (bubble + composed, so they cross the shadow boundary):
  *   event-pushed   detail: { response }  — dispatched on a successful push.
  *   index-cleared  detail: { response }  — dispatched after the target index
@@ -52,7 +55,9 @@ class EventEditor extends HTMLElement {
     if (this.shadowRoot.childElementCount > 0) {
       const doc = this._textarea ? this._textarea.value : "";
       const idx = this._indexInput ? this._indexInput.value : "";
+      const times = this._timesInput ? this._timesInput.value : "";
       this._render();
+      if (this._timesInput && times) this._timesInput.value = times;
       if (this._textarea) this._textarea.value = doc;
       if (this._indexInput && idx) this._indexInput.value = idx;
     }
@@ -195,6 +200,16 @@ class EventEditor extends HTMLElement {
           background: transparent;
           border: 1px solid var(--ee-border);
         }
+        input.times {
+          width: 5.5rem;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 0.875rem;
+          padding: 8px 10px;
+          border: 1px solid var(--ee-border);
+          border-radius: var(--ee-radius);
+          outline: none;
+        }
+        input.times:focus { border-color: var(--ee-accent); }
         .count {
           margin-left: auto;
           font-size: 0.8rem;
@@ -233,6 +248,9 @@ class EventEditor extends HTMLElement {
         )}"></textarea>
         <div class="toolbar">
           <button type="button" part="button" class="push">Push</button>
+          <input class="times" part="times" type="number" min="1" step="1"
+            value="1" aria-label="Number of times to push"
+            title="How many times the event is pushed (1 ms apart)" />
           <button type="button" class="format">Format</button>
           <span class="count" part="count" title="Pushes this session">0</span>
         </div>
@@ -243,6 +261,7 @@ class EventEditor extends HTMLElement {
     this._textarea = this.shadowRoot.querySelector("textarea");
     this._indexInput = this.shadowRoot.querySelector("input.index");
     this._pushBtn = this.shadowRoot.querySelector(".push");
+    this._timesInput = this.shadowRoot.querySelector("input.times");
     this._clearBtn = this.shadowRoot.querySelector(".clear");
     this._formatBtn = this.shadowRoot.querySelector(".format");
     this._count = this.shadowRoot.querySelector(".count");
@@ -283,10 +302,6 @@ class EventEditor extends HTMLElement {
   }
 
   async _onPush() {
-    // Count every press of the Push button for this session (in-memory only).
-    this._pushCount = (this._pushCount || 0) + 1;
-    this._count.textContent = String(this._pushCount);
-
     const raw = this._textarea.value.trim();
     if (!raw) {
       this._fail("Please enter a JSON event before pushing.");
@@ -312,39 +327,62 @@ class EventEditor extends HTMLElement {
       return;
     }
 
+    const times = Number(this._timesInput.value);
+    if (!Number.isInteger(times) || times < 1) {
+      this._fail("Number of pushes must be a whole number of at least 1.");
+      return;
+    }
+
     let url = this.endpoint;
     url += `${url.includes("?") ? "&" : "?"}index=${encodeURIComponent(index)}`;
 
     this._pushBtn.disabled = true;
-    this._pushBtn.textContent = "Pushing…";
+    this._timesInput.disabled = true;
+    let sent = 0;
     try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(parsed),
-      });
-      const data = await res.json().catch(() => ({}));
+      for (let i = 1; i <= times; i++) {
+        this._pushBtn.textContent = times > 1 ? `Pushing ${i}/${times}…` : "Pushing…";
+        // Session-only push counter (in-memory), counts every event sent.
+        this._pushCount = (this._pushCount || 0) + 1;
+        this._count.textContent = String(this._pushCount);
 
-      if (!res.ok) {
-        this._fail(data.message || `Request failed (HTTP ${res.status}).`);
-        return;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(parsed),
+        });
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok) {
+          this._fail(
+            `${data.message || `Request failed (HTTP ${res.status}).`}` +
+              (times > 1 ? ` (stopped after ${sent}/${times} events)` : "")
+          );
+          return;
+        }
+        sent++;
+
+        this._showStatus(
+          times > 1
+            ? `Pushed ${sent}/${times} events to "${data.index}".`
+            : `Pushed to "${data.index}" (id: ${data.id}, ${data.result}).`,
+          "success"
+        );
+        this.dispatchEvent(
+          new CustomEvent("event-pushed", {
+            detail: { response: data },
+            bubbles: true,
+            composed: true,
+          })
+        );
+
+        if (i < times) await new Promise((resolve) => setTimeout(resolve, 1));
       }
-
-      this._showStatus(
-        `Pushed to "${data.index}" (id: ${data.id}, ${data.result}).`,
-        "success"
-      );
-      this.dispatchEvent(
-        new CustomEvent("event-pushed", {
-          detail: { response: data },
-          bubbles: true,
-          composed: true,
-        })
-      );
     } catch (err) {
       this._fail(`Network error: ${err.message}`);
     } finally {
       this._pushBtn.disabled = false;
+      this._timesInput.disabled = false;
       this._pushBtn.textContent = "Push";
     }
   }
